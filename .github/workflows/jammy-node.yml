@@ -1,0 +1,138 @@
+# The Node binding and tools of this exact release, built on Ubuntu 22.04 (glibc 2.35).
+# Upstream's linux-x64 package is built on Ubuntu 26.04 and needs glibc 2.43 and GLIBCXX 3.4.34;
+# OpenItem3's build agent and app servers run Ubuntu 22.04, where it cannot load.
+# The C++ runtime is linked statically, so the result needs only the box's glibc.
+# A run on this branch publishes release v26.10.0-wyobi.1 only after every check below passes.
+name: node-binding-ubuntu-22.04
+
+on:
+  push:
+    branches: [jammy-26.10.0]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VCPKG_COMMIT_ID: d015e31e90838a4c9dfa3eed45979bc70d9357fc
+  RELEASE_TAG: v26.10.0-wyobi.1
+  MAX_GLIBC: '2.35'
+  MAX_GLIBCXX: '3.4.30'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      CC: gcc-13
+      CXX: g++-13
+      VCPKG_DEFAULT_TRIPLET: x64-linux
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-bincache,readwrite
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compiler (gcc 13 on jammy)
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update -y
+          sudo apt-get install -y gcc-13 g++-13 ninja-build pkg-config autoconf automake libtool
+          ldd --version | head -1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-bincache
+          key: vcpkg-jammy-gcc13-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlay-ports/**') }}
+          restore-keys: vcpkg-jammy-gcc13-${{ env.VCPKG_COMMIT_ID }}-
+
+      - run: mkdir -p ${{ github.workspace }}/.vcpkg-bincache
+
+      - name: vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          runVcpkgInstall: true
+          vcpkgJsonGlob: 'vcpkg.json'
+
+      - run: npm ci --ignore-scripts
+
+      - name: Build
+        run: |
+          STATIC_RT="-static-libstdc++ -static-libgcc"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_NODE_BINDINGS=ON \
+            -DENABLE_LTO=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS="${STATIC_RT}" \
+            -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_RT}" \
+            -DCMAKE_MODULE_LINKER_FLAGS="${STATIC_RT}"
+          cmake --build build --parallel $(nproc)
+          ls -la lib/binding_napi_v8/
+
+      - name: Every binary loads on glibc 2.35
+        run: |
+          fail=0
+          for f in lib/binding_napi_v8/*; do
+            file "$f" | grep -q ELF || continue
+            g=$(objdump -T "$f" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
+            x=$(objdump -T "$f" | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sort -V | tail -1)
+            echo "$(basename "$f"): GLIBC ${g:-none} GLIBCXX ${x:-none}"
+            if [ -n "$g" ] && [ "$(printf '%s\n%s\n' "$g" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_GLIBC" ]; then echo "  needs glibc $g > $MAX_GLIBC"; fail=1; fi
+            if [ -n "$x" ] && [ "$(printf '%s\n%s\n' "$x" "$MAX_GLIBCXX" | sort -V | tail -1)" != "$MAX_GLIBCXX" ]; then echo "  needs GLIBCXX $x > $MAX_GLIBCXX"; fail=1; fi
+          done
+          exit $fail
+
+      - name: Build a dataset and route on it, on this Ubuntu 22.04 box
+        run: |
+          B=lib/binding_napi_v8
+          mkdir -p /tmp/monaco && cp test/data/monaco.osm.pbf /tmp/monaco/
+          $B/osrm-extract -p profiles/car.lua /tmp/monaco/monaco.osm.pbf
+          $B/osrm-partition /tmp/monaco/monaco.osrm
+          $B/osrm-customize /tmp/monaco/monaco.osrm
+          node -e "
+            var OSRM = require('./lib/index.js');
+            var o = new OSRM({ path: '/tmp/monaco/monaco.osrm', algorithm: 'MLD', mmap_memory: true });
+            o.route({ coordinates: [[7.41337, 43.72956], [7.41983, 43.73115]] }, function(err, r) {
+              if(err) { console.error(err); process.exit(1); }
+              console.log('route ok, ' + Math.round(r.routes[0].distance) + ' m');
+              o.match({ coordinates: [[7.41337, 43.72956], [7.41546, 43.73077], [7.41983, 43.73115]], timestamps: [0, 60, 120] }, function(e2, m) {
+                if(e2) { console.error(e2); process.exit(1); }
+                console.log('match ok, ' + m.matchings.length + ' matching(s)');
+              });
+            });"
+
+      - name: Package (the npm package as published, pointed at this fork's release)
+        run: |
+          ./node_modules/.bin/node-pre-gyp package
+          mkdir -p out
+          find build/stage -name 'node_osrm-*linux-x64*.tar.gz' -exec cp {} out/ \;
+          test -s out/node_osrm-v26.10.0-8-linux-x64-Release.tar.gz
+          ls -la out
+          curl -fsSL -o out/node_osrm-v26.10.0-8-darwin-arm64-Release.tar.gz \
+            https://github.com/Project-OSRM/osrm-backend/releases/download/v26.10.0/node_osrm-v26.10.0-8-darwin-arm64-Release.tar.gz
+          mkdir -p /tmp/npmpkg && cd /tmp/npmpkg
+          npm pack @project-osrm/osrm@26.10.0
+          tar -xzf project-osrm-osrm-26.10.0.tgz
+          node -e "
+            var fs = require('fs'), p = JSON.parse(fs.readFileSync('package/package.json'));
+            p.binary.remote_path = './wyobi/osrm-backend/releases/download/${RELEASE_TAG}/';
+            fs.writeFileSync('package/package.json', JSON.stringify(p, null, 2) + '\n');
+            console.log('binary:', JSON.stringify(p.binary));"
+          tar -czf ${GITHUB_WORKSPACE}/out/project-osrm-osrm-26.10.0-wyobi.1.tgz package
+          ls -la ${GITHUB_WORKSPACE}/out
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.RELEASE_TAG }}
+          body: OSRM 26.10.0 Node binding and tools built on Ubuntu 22.04 (glibc 2.35, static libstdc++), plus upstream's darwin-arm64 package and the npm package pointed at this release.
+          files: out/*
