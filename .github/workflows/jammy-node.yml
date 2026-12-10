@@ -58,6 +58,13 @@ jobs:
           runVcpkgInstall: true
           vcpkgJsonGlob: 'vcpkg.json'
 
+      # Saved now, not at job end: a later failing step would otherwise lose 15 minutes of dependency builds.
+      - name: Save vcpkg binary cache
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-bincache
+          key: vcpkg-jammy-gcc13-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlay-ports/**') }}-${{ github.run_id }}
+
       - run: npm ci --ignore-scripts
 
       - name: Build
@@ -97,7 +104,7 @@ jobs:
           $B/osrm-partition /tmp/monaco/monaco.osrm
           $B/osrm-customize /tmp/monaco/monaco.osrm
           node -e "
-            var OSRM = require('./lib/index.js');
+            var OSRM = require('./lib/index.js').default;
             var o = new OSRM({ path: '/tmp/monaco/monaco.osrm', algorithm: 'MLD', mmap_memory: true });
             o.route({ coordinates: [[7.41337, 43.72956], [7.41983, 43.73115]] }, function(err, r) {
               if(err) { console.error(err); process.exit(1); }
