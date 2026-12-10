@@ -106,10 +106,12 @@ jobs:
           node -e "
             var OSRM = require('./lib/index.js').default;
             var o = new OSRM({ path: '/tmp/monaco/monaco.osrm', algorithm: 'MLD', mmap_memory: true });
-            o.route({ coordinates: [[7.41337, 43.72956], [7.41983, 43.73115]] }, function(err, r) {
+            o.route({ coordinates: [[7.41337, 43.72956], [7.41983, 43.73115]], overview: 'full', geometries: 'geojson' }, function(err, r) {
               if(err) { console.error(err); process.exit(1); }
               console.log('route ok, ' + Math.round(r.routes[0].distance) + ' m');
-              o.match({ coordinates: [[7.41337, 43.72956], [7.41546, 43.73077], [7.41983, 43.73115]], timestamps: [0, 60, 120] }, function(e2, m) {
+              var g = r.routes[0].geometry.coordinates;
+              var pts = [g[0], g[Math.floor(g.length / 2)], g[g.length - 1]];
+              o.match({ coordinates: pts, timestamps: [0, 60, 120] }, function(e2, m) {
                 if(e2) { console.error(e2); process.exit(1); }
                 console.log('match ok, ' + m.matchings.length + ' matching(s)');
               });
